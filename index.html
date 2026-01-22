@@ -1,0 +1,681 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>GLB + chute + livre ouvert + ambiance Caravage</title>
+  <style>
+    body { margin: 0; overflow: hidden; background:#111; }
+    canvas { display:block; }
+  </style>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.161.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.161.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+
+<script type="module">
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+/* =========================
+   Caméra / scène
+   ========================= */
+const START_POS    = new THREE.Vector3(12.888, 50.0, 0.193);
+const START_TARGET = new THREE.Vector3(-0.025, 44.925, 0.472);
+const ENABLE_CONTROLS = false;
+
+/* Décalages “à l’écran” (repère caméra) */
+const LIGHT_UP = 6;
+const LIGHT_RIGHT = 6;
+
+/* =========================
+   Ramp expo (livre qui chute)
+   ========================= */
+const RAMP_DURATION = 30.0;
+const RAMP_SHARPNESS = 6.0;
+
+function clamp01(x){ return Math.max(0, Math.min(1, x)); }
+function lerp(a,b,t){ return a + (b-a)*t; }
+function expoRamp01(t01, sharpness = RAMP_SHARPNESS) {
+  const s = sharpness;
+  const num = Math.exp(s * t01) - 1;
+  const den = Math.exp(s) - 1;
+  return den === 0 ? t01 : (num / den);
+}
+
+/* =========================
+   Réglages livre qui chute (MIN -> MAX)
+   ========================= */
+const MIN = {
+  FALL_SPEED:     0.001,
+  FALL_DISTANCE:  0.0002,
+  WOBBLE:         0.00018,
+  ZOOM_PULSE:     0.0008,
+
+  SPIN_OSC_X:     0.002,
+  SPIN_OSC_Y:     0.056,
+  SPIN_FREQ_X:    0.09,
+  SPIN_FREQ_Y:    1.01,
+  SPIN_CONT_X:    0.02,
+  SPIN_CONT_Y:    0.02,
+
+  SCROLL_SPEED:   0.01
+};
+
+const MAX = {
+  FALL_SPEED:     0.05,
+  FALL_DISTANCE:  0.002,
+  WOBBLE:         0.0018,
+  ZOOM_PULSE:     0.008,
+
+  SPIN_OSC_X:     0.02,
+  SPIN_OSC_Y:     0.56,
+  SPIN_FREQ_X:    0.9,
+  SPIN_FREQ_Y:    1.1,
+  SPIN_CONT_X:    0.2,
+  SPIN_CONT_Y:    0.2,
+
+  SCROLL_SPEED:   0.5
+};
+
+/* =========================
+   Réglages livre OUVERT (Node_0)
+   ========================= */
+const OPEN = {
+  FLOAT_AMP: 0.00035,
+  FLOAT_FREQ: 0.8,
+
+  WOBBLE: 0.00055,
+  WOB_FREQ_X: 1.2,
+  WOB_FREQ_Y: 1.0,
+  WOB_FREQ_Z: 0.9,
+
+  SPIN_OSC_X: 0.02,
+  SPIN_OSC_Y: 0.09,
+  SPIN_FREQ_X: 0.7,
+  SPIN_FREQ_Y: 0.85,
+
+  SPIN_CONT_X: 0.0,
+  SPIN_CONT_Y: 0.0,
+
+  SCALE_PULSE: 0.0012,
+  SCALE_FREQ: 1.0,
+
+  APPROACH_DIST: 4.0,
+  TRANSITION_TIME: 0.1
+};
+
+/* =========================
+   Hover slow (survol livre qui chute)
+   ========================= */
+const raycaster = new THREE.Raycaster();
+const mouseNDC = new THREE.Vector2(-999, -999);
+let hoverTarget = 0;
+let hoverAmount = 0;
+const HOVER_SMOOTH = 6;
+
+window.addEventListener("mousemove", (e) => {
+  mouseNDC.x = (e.clientX / window.innerWidth) * 2 - 1;
+  mouseNDC.y = -(e.clientY / window.innerHeight) * 2 + 1;
+});
+window.addEventListener("mouseleave", () => {
+  mouseNDC.set(-999, -999);
+  hoverTarget = 0;
+});
+
+/* Click toggle */
+window.addEventListener("pointerdown", (e) => {
+  mouseNDC.x = (e.clientX / window.innerWidth) * 2 - 1;
+  mouseNDC.y = -(e.clientY / window.innerHeight) * 2 + 1;
+  handleClickToggle();
+});
+
+/* =========================
+   Renderer / Scene / Camera
+   ========================= */
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+// rendu “ciné”
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.physicallyCorrectLights = true;
+
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+
+/* Fog / haze */
+scene.fog = new THREE.FogExp2(0x0a0a10, 0.018);
+
+/* Background gradient */
+function makeGradientBackground() {
+  const c = document.createElement("canvas");
+  c.width = 2; c.height = 512;
+  const g = c.getContext("2d");
+  const grd = g.createLinearGradient(0, 0, 0, c.height);
+  grd.addColorStop(0.00, "#050508");
+  grd.addColorStop(0.45, "#0b0b12");
+  grd.addColorStop(1.00, "#120a0a");
+  g.fillStyle = grd;
+  g.fillRect(0, 0, c.width, c.height);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+scene.background = makeGradientBackground();
+
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.01, 20000);
+camera.position.copy(START_POS);
+camera.lookAt(START_TARGET);
+camera.updateProjectionMatrix();
+
+let controls = null;
+if (ENABLE_CONTROLS) {
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.07;
+  controls.target.copy(START_TARGET);
+  controls.update();
+}
+
+/* =========================
+   Lights : 3 points Caravage + ombres floues supplémentaires
+   ========================= */
+scene.add(new THREE.AmbientLight(0xffffff, 0.06));
+
+/* KEY : ombre principale */
+const keyLight = new THREE.DirectionalLight(0xffe0c2, 0.8);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(4096, 1096);
+keyLight.shadow.bias = -0.00015;
+keyLight.shadow.normalBias = 0.08;
+keyLight.shadow.radius = 3; // plutôt net
+scene.add(keyLight);
+scene.add(keyLight.target);
+
+/* FILL : pas d’ombre */
+const fillLight = new THREE.DirectionalLight(0xa7b6ff, 0.30);
+fillLight.castShadow = false;
+scene.add(fillLight);
+
+/* RIM : pas d’ombre */
+const rimLight = new THREE.DirectionalLight(0xffffff, 0.85);
+rimLight.castShadow = false;
+scene.add(rimLight);
+
+/* ✅ Ombres floues supplémentaires (2 lights de shadow “soft”)
+   👉 IMPORTANT: elles ne doivent affecter QUE le shadow-catcher (layer 1) */
+const softShadow1 = new THREE.DirectionalLight(0xffe0c2, 0.35);
+softShadow1.castShadow = true;
+softShadow1.shadow.mapSize.set(1024, 1024); // flou naturel
+softShadow1.shadow.bias = -0.0002;
+softShadow1.shadow.normalBias = 0.10;
+softShadow1.shadow.radius = 30; // plus flou
+softShadow1.layers.set(1);      // ✅ seulement layer 1
+scene.add(softShadow1);
+scene.add(softShadow1.target);
+
+const softShadow2 = new THREE.DirectionalLight(0xffe0c2, 0.22);
+softShadow2.castShadow = true;
+softShadow2.shadow.mapSize.set(512, 512); // encore plus flou
+softShadow2.shadow.bias = -0.00025;
+softShadow2.shadow.normalBias = 0.12;
+softShadow2.shadow.radius = 14;
+softShadow2.layers.set(1);      // ✅ seulement layer 1
+scene.add(softShadow2);
+scene.add(softShadow2.target);
+
+/* Shadow frustum helper */
+function setupShadowCamera(light, box=22, near=0.1, far=300) {
+  light.shadow.camera.left   = -box;
+  light.shadow.camera.right  =  box;
+  light.shadow.camera.top    =  box;
+  light.shadow.camera.bottom = -box;
+  light.shadow.camera.near   =  near;
+  light.shadow.camera.far    =  far;
+  light.shadow.camera.updateProjectionMatrix();
+}
+
+/* ⚠️ IMPORTANT: frustums */
+setupShadowCamera(keyLight, 22);
+setupShadowCamera(softShadow1, 28);
+setupShadowCamera(softShadow2, 34);
+
+/* Placement des 5 lumières en fonction de la caméra */
+function updateThreePointFromCamera() {
+  const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion).normalize();
+  const up    = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
+  const fwd   = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
+
+  // KEY
+  keyLight.position.copy(camera.position);
+  keyLight.position.addScaledVector(up, LIGHT_UP);
+  keyLight.position.addScaledVector(right, LIGHT_RIGHT);
+  keyLight.target.position.copy(START_TARGET);
+  keyLight.target.updateMatrixWorld();
+
+  // FILL
+  fillLight.position.copy(camera.position);
+  fillLight.position.addScaledVector(up, -LIGHT_UP * 0.7);
+  fillLight.position.addScaledVector(right, -LIGHT_RIGHT * 1.3);
+  fillLight.position.addScaledVector(fwd, -4.0);
+
+  // RIM
+  rimLight.position.copy(START_TARGET);
+  rimLight.position.addScaledVector(fwd, -10.0);
+  rimLight.position.addScaledVector(up, 8.0);
+  rimLight.position.addScaledVector(right, -4.0);
+
+  // SOFT 1 : léger décalage
+  softShadow1.position.copy(keyLight.position);
+  softShadow1.position.addScaledVector(right, -6);
+  softShadow1.position.addScaledVector(up, 3);
+  softShadow1.target.position.copy(START_TARGET);
+  softShadow1.target.updateMatrixWorld();
+
+  // SOFT 2 : autre décalage
+  softShadow2.position.copy(keyLight.position);
+  softShadow2.position.addScaledVector(right, 10);
+  softShadow2.position.addScaledVector(up, -2);
+  softShadow2.target.position.copy(START_TARGET);
+  softShadow2.target.updateMatrixWorld();
+}
+updateThreePointFromCamera();
+
+/* =========================
+   Textures / Objects
+   ========================= */
+let scrollingTexture = null;
+
+// ✅ shadow catcher (plan transparent qui ne rend QUE l’ombre)
+let shadowCatcher = null;
+
+// livre qui chute
+let bookRoot = null;
+let bookPivot = null;
+let bookPivotBasePos = null;
+let bookBaseScale = null;
+
+// livre ouvert
+let openBookRoot = null;
+let openBookPivot = null;
+let openBookPivotBasePos = null;
+let openBookBaseScale = null;
+
+/* Transition livre ouvert */
+let openTransition = 0;
+let openTransitionTarget = 0;
+let openBookMode = false;
+
+function fallingBookAllowedVisible() {
+  return !openBookMode && openTransition < 0.001;
+}
+
+/* Phases */
+const clock = new THREE.Clock();
+const startTime = performance.now();
+
+let fallPhase = 0;
+let scrollPhase = 0;
+let spinPhaseX = 0;
+let spinPhaseY = 0;
+
+let openSpinX = 0;
+let openSpinY = 0;
+
+/* Helpers */
+function enableShadowsRec(obj, cast=true, receive=true) {
+  obj.traverse((o) => {
+    if (o.isMesh) {
+      o.castShadow = cast;
+      o.receiveShadow = receive;
+      if (o.material) o.material.needsUpdate = true;
+    }
+  });
+}
+
+function makeCenteredPivot(node) {
+  const parent = node.parent;
+  if (!parent) return null;
+
+  const box = new THREE.Box3().setFromObject(node);
+  const centerWorld = box.getCenter(new THREE.Vector3());
+
+  const pivot = new THREE.Object3D();
+  const centerLocal = parent.worldToLocal(centerWorld.clone());
+  pivot.position.copy(centerLocal);
+
+  parent.add(pivot);
+
+  node.position.sub(centerLocal);
+  pivot.add(node);
+
+  return { pivot, basePos: pivot.position.clone(), baseScale: node.scale.clone() };
+}
+
+/* Transition: basePos -> basePos avancée vers caméra
+   ✅ IMPORTANT: on calcule la cible UNE FOIS à l’ouverture (pas dans la loop) */
+let openBookApproachPosLocal = null;
+
+function computeApproachLocalPosOnce() {
+  if (!openBookPivot || !openBookPivotBasePos) return;
+
+  const parent = openBookPivot.parent;
+  const pivotWorld = openBookPivot.getWorldPosition(new THREE.Vector3());
+
+  const camDirWorld = new THREE.Vector3().subVectors(camera.position, pivotWorld).normalize();
+  const targetWorld = pivotWorld.clone().addScaledVector(camDirWorld, OPEN.APPROACH_DIST);
+
+  const targetLocal = parent.worldToLocal(targetWorld.clone());
+  openBookApproachPosLocal = targetLocal.clone();
+}
+
+function smoothstep01(x) {
+  x = clamp01(x);
+  return x * x * (3 - 2 * x);
+}
+
+function applyOpenTransitionPosition(floatY = 0) {
+  if (!openBookPivot || !openBookPivotBasePos || !openBookApproachPosLocal) return;
+
+  const e = smoothstep01(openTransition);
+  const tmp = new THREE.Vector3().lerpVectors(openBookPivotBasePos, openBookApproachPosLocal, e);
+  tmp.y += floatY;
+  openBookPivot.position.copy(tmp);
+}
+
+/* Mode / visibilité */
+function setOpenBookMode(open) {
+  openBookMode = open;
+  openTransitionTarget = open ? 1 : 0;
+
+  if (open) {
+    computeApproachLocalPosOnce();
+    if (openBookPivot) openBookPivot.visible = true;
+    if (bookPivot) bookPivot.visible = false;
+    if (bookRoot) bookRoot.visible = false;
+  } else {
+    if (bookPivot) bookPivot.visible = false;
+    if (bookRoot) bookRoot.visible = false;
+  }
+}
+
+function updateFallingBookVisibility() {
+  const showFalling = fallingBookAllowedVisible();
+  if (bookPivot) bookPivot.visible = showFalling;
+  if (bookRoot) bookRoot.visible = showFalling;
+}
+
+/* Click logic */
+function hitTest(obj) {
+  if (!obj || !obj.visible) return false;
+  raycaster.setFromCamera(mouseNDC, camera);
+  return raycaster.intersectObject(obj, true).length > 0;
+}
+
+function handleClickToggle() {
+  if (openBookMode && openBookPivot && hitTest(openBookPivot)) {
+    setOpenBookMode(false);
+    return;
+  }
+
+  if (!openBookMode && fallingBookAllowedVisible()) {
+    if (bookPivot && hitTest(bookPivot)) { setOpenBookMode(true); return; }
+    if (bookRoot && hitTest(bookRoot))  { setOpenBookMode(true); return; }
+  }
+}
+
+/* =========================
+   Load GLB
+   ========================= */
+const loader = new GLTFLoader();
+loader.load(
+  "./model/scene.glb",
+  (gltf) => {
+    const root = gltf.scene;
+    scene.add(root);
+
+    const plane = root.getObjectByName("Plane");
+    if (plane) { plane.receiveShadow = true; plane.castShadow = false; }
+
+    // livre chute
+    bookRoot = root.getObjectByName("book1") || root.getObjectByName("book1_book1_mtl_0");
+    if (bookRoot) {
+      enableShadowsRec(bookRoot, true, true);
+      const res = makeCenteredPivot(bookRoot);
+      if (res) { bookPivot = res.pivot; bookPivotBasePos = res.basePos; bookBaseScale = res.baseScale; }
+    }
+
+    // livre ouvert
+    openBookRoot = root.getObjectByName("Node_0");
+    if (openBookRoot) {
+      enableShadowsRec(openBookRoot, true, true);
+      const res2 = makeCenteredPivot(openBookRoot);
+      if (res2) { openBookPivot = res2.pivot; openBookPivotBasePos = res2.basePos; openBookBaseScale = res2.baseScale; }
+    }
+
+    // texture plan (texte)
+    if (plane && plane.isMesh) {
+      const tex = new THREE.TextureLoader().load("./image/gradiva.png");
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(1, 3);
+      tex.center.set(0.5, 0.5);
+      tex.rotation = Math.PI / 2;
+      tex.repeat.x *= -1;
+      tex.offset.x = 1;
+      scrollingTexture = tex;
+
+      plane.material = new THREE.MeshStandardMaterial({
+        map: tex,
+        roughness: 1.0,
+        metalness: 0.0,
+        side: THREE.DoubleSide
+      });
+      plane.material.needsUpdate = true;
+
+      /* =========================================================
+         ✅ MODIF PRINCIPALE : Shadow-catcher (plusieurs ombres)
+         - Le texte reste avec son matériau
+         - Un plan transparent AU-DESSUS ne rend que les ombres
+         - softShadow1/2 ne touchent que ce plan (layer 1)
+         ========================================================= */
+
+      // Layers : texte sur layer 0
+      plane.layers.set(0);
+
+      // Shadow catcher (ombre par-dessus le texte)
+      shadowCatcher = new THREE.Mesh(
+        plane.geometry.clone(),
+        new THREE.ShadowMaterial({ opacity: 0.25 }) // force globale des ombres superposées
+      );
+      shadowCatcher.position.copy(plane.position);
+      shadowCatcher.rotation.copy(plane.rotation);
+      shadowCatcher.scale.copy(plane.scale);
+
+      shadowCatcher.material.transparent = true;
+      shadowCatcher.material.depthWrite = false;
+
+      // évite le z-fighting (plan très proche)
+      shadowCatcher.material.polygonOffset = true;
+      shadowCatcher.material.polygonOffsetFactor = -2;
+      shadowCatcher.material.polygonOffsetUnits = -2;
+
+      shadowCatcher.receiveShadow = true;
+      shadowCatcher.castShadow = false;
+      shadowCatcher.renderOrder = 10;
+
+      // Shadow catcher sur layer 1
+      shadowCatcher.layers.set(1);
+
+      // La caméra doit voir la layer 1 aussi
+      camera.layers.enable(1);
+
+      root.add(shadowCatcher);
+    }
+
+    // ✅ Les livres doivent aussi exister sur la layer 1 (pour projeter sur shadowCatcher)
+    if (bookRoot) bookRoot.layers.enable(1);
+    if (bookPivot) bookPivot.layers.enable(1);
+    if (openBookRoot) openBookRoot.layers.enable(1);
+    if (openBookPivot) openBookPivot.layers.enable(1);
+
+    // init
+    if (openBookPivot) openBookPivot.visible = false;
+    openTransition = 0;
+    openTransitionTarget = 0;
+    openBookMode = false;
+
+    updateFallingBookVisibility();
+
+    if (ENABLE_CONTROLS && controls) {
+      controls.update();
+      updateThreePointFromCamera();
+    }
+  },
+  undefined,
+  (err) => console.error("Erreur de chargement du GLB :", err)
+);
+
+/* Resize */
+window.addEventListener("resize", () => {
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+});
+
+/* =========================
+   Loop
+   ========================= */
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = clock.getDelta();
+  const t = performance.now() * 0.001;
+
+  // Transition livre ouvert (stable)
+  if (openBookPivot) {
+    const speed = 1 / Math.max(0.001, OPEN.TRANSITION_TIME);
+    const step = 1 - Math.exp(-speed * dt);
+    openTransition += (openTransitionTarget - openTransition) * step;
+
+    const floatY = Math.sin(t * OPEN.FLOAT_FREQ) * OPEN.FLOAT_AMP;
+    applyOpenTransitionPosition(floatY);
+
+    if (!openBookMode && openTransition < 0.001) {
+      openBookPivot.visible = false;
+    }
+  }
+
+  updateFallingBookVisibility();
+
+  // ramp expo + hover si chute visible
+  const elapsed = (performance.now() - startTime) / 1000;
+  const t01 = clamp01(elapsed / RAMP_DURATION);
+  const kBase = expoRamp01(t01);
+
+  const fallingVisible = fallingBookAllowedVisible();
+
+  if (fallingVisible && bookPivot && bookPivot.visible) {
+    raycaster.setFromCamera(mouseNDC, camera);
+    hoverTarget = raycaster.intersectObject(bookPivot, true).length > 0 ? 1 : 0;
+  } else hoverTarget = 0;
+
+  const smoothHover = 1 - Math.exp(-HOVER_SMOOTH * dt);
+  hoverAmount += (hoverTarget - hoverAmount) * smoothHover;
+
+  const mixK = fallingVisible ? (kBase * (1 - hoverAmount)) : 0;
+
+  const FALL_SPEED    = lerp(MIN.FALL_SPEED,    MAX.FALL_SPEED,    mixK);
+  const FALL_DISTANCE = lerp(MIN.FALL_DISTANCE, MAX.FALL_DISTANCE, mixK);
+  const WOBBLE        = lerp(MIN.WOBBLE,        MAX.WOBBLE,        mixK);
+  const ZOOM_PULSE    = lerp(MIN.ZOOM_PULSE,    MAX.ZOOM_PULSE,    mixK);
+
+  const SPIN_OSC_X    = lerp(MIN.SPIN_OSC_X,    MAX.SPIN_OSC_X,    mixK);
+  const SPIN_OSC_Y    = lerp(MIN.SPIN_OSC_Y,    MAX.SPIN_OSC_Y,    mixK);
+  const SPIN_FREQ_X   = lerp(MIN.SPIN_FREQ_X,   MAX.SPIN_FREQ_X,   mixK);
+  const SPIN_FREQ_Y   = lerp(MIN.SPIN_FREQ_Y,   MAX.SPIN_FREQ_Y,   mixK);
+  const SPIN_CONT_X   = lerp(MIN.SPIN_CONT_X,   MAX.SPIN_CONT_X,   mixK);
+  const SPIN_CONT_Y   = lerp(MIN.SPIN_CONT_Y,   MAX.SPIN_CONT_Y,   mixK);
+
+  const SCROLL_SPEED  = lerp(MIN.SCROLL_SPEED,  MAX.SCROLL_SPEED,  mixK);
+
+  fallPhase = (fallPhase + dt * FALL_SPEED) % 1;
+  scrollPhase = (scrollPhase + dt * SCROLL_SPEED) % 1;
+  spinPhaseX += dt * SPIN_CONT_X;
+  spinPhaseY += dt * SPIN_CONT_Y;
+
+  if (scrollingTexture) scrollingTexture.offset.y = 1 - scrollPhase;
+
+  // livre qui chute
+  if (fallingVisible && bookPivot && bookPivotBasePos && bookRoot && bookBaseScale) {
+    const eased = fallPhase * fallPhase;
+
+    bookPivot.position.y = bookPivotBasePos.y - eased * FALL_DISTANCE;
+
+    const wobX = Math.sin(t * 2.6) * WOBBLE * 0.35;
+    const wobY = Math.sin(t * 3.2) * WOBBLE;
+    const wobZ = Math.cos(t * 2.1) * WOBBLE * 0.25;
+
+    const spinOscX = Math.sin(t * SPIN_FREQ_X) * SPIN_OSC_X;
+    const spinOscY = Math.sin(t * SPIN_FREQ_Y) * SPIN_OSC_Y;
+
+    bookPivot.rotation.set(
+      wobX + spinOscX + spinPhaseX,
+      wobY + spinOscY + spinPhaseY,
+      wobZ
+    );
+
+    const s = 1 + Math.sin(t * 2.0) * ZOOM_PULSE;
+    bookRoot.scale.set(bookBaseScale.x * s, bookBaseScale.y * s, bookBaseScale.z * s);
+  }
+
+  // livre ouvert (oscillation propre)
+  if (openBookPivot && openBookPivot.visible && openBookRoot && openBookBaseScale) {
+    openSpinX += dt * OPEN.SPIN_CONT_X;
+    openSpinY += dt * OPEN.SPIN_CONT_Y;
+
+    const wobX = Math.sin(t * OPEN.WOB_FREQ_X) * OPEN.WOBBLE;
+    const wobY = Math.sin(t * OPEN.WOB_FREQ_Y) * OPEN.WOBBLE;
+    const wobZ = Math.cos(t * OPEN.WOB_FREQ_Z) * OPEN.WOBBLE * 0.6;
+
+    const spinOscX = Math.sin(t * OPEN.SPIN_FREQ_X) * OPEN.SPIN_OSC_X;
+    const spinOscY = Math.sin(t * OPEN.SPIN_FREQ_Y) * OPEN.SPIN_OSC_Y;
+
+    openBookPivot.rotation.set(
+      wobX + spinOscX + openSpinX,
+      wobY + spinOscY + openSpinY,
+      wobZ
+    );
+
+    const s = 1 + Math.sin(t * OPEN.SCALE_FREQ) * OPEN.SCALE_PULSE;
+    openBookRoot.scale.set(openBookBaseScale.x * s, openBookBaseScale.y * s, openBookBaseScale.z * s);
+  }
+
+  if (controls) {
+    controls.update();
+    updateThreePointFromCamera();
+    // ✅ PAS de computeApproachLocalPos() ici
+  }
+
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+
+</body>
+</html>
